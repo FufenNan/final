@@ -1,0 +1,11 @@
+data_sources=models/datasets/house_world_mpc.csv
+label_source=tracking_mpc
+controller_type=feedforward_dnn
+feature_type=relative_body_goal_v1
+model_file=trained_model_house.h5
+num_samples=11985
+x_range=[-5.039,-0.211]
+y_range=[-0.014,3.740]
+goal_x_range=[-3.500,3.500]
+goal_y_range=[-3.000,3.000]
+source_file=models/datasets/house_world_mpc.csv

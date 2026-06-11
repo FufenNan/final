@@ -1,0 +1,65 @@
+<launch>
+  <arg name="model" default="waffle_pi"/>
+  <arg name="ref_mode" default="patrol"/>
+  <arg name="output_csv" default="/home/ubuntu/final_Siqi_Zhang_ws/src/final_proj/models/datasets/world_world_mpc.csv"/>
+  <arg name="collection_minutes" default="60"/>
+
+  <env name="TURTLEBOT3_MODEL" value="$(arg model)"/>
+
+  <!-- world.world for data collection (uses empty_world.launch directly to allow headless mode) -->
+  <include file="$(find gazebo_ros)/launch/empty_world.launch">
+    <arg name="world_name" value="$(find turtlebot3_gazebo)/worlds/turtlebot3_world.world"/>
+    <arg name="paused" value="false"/>
+    <arg name="use_sim_time" value="true"/>
+    <arg name="gui" value="false"/>
+    <arg name="headless" value="true"/>
+    <arg name="debug" value="false"/>
+  </include>
+
+  <param name="robot_description" command="$(find xacro)/xacro --inorder $(find turtlebot3_description)/urdf/turtlebot3_$(arg model).urdf.xacro" />
+
+  <node pkg="gazebo_ros" type="spawn_model" name="spawn_urdf"
+        args="-urdf -model turtlebot3_$(arg model) -x -2.0 -y -0.5 -z 0.0 -param robot_description" />
+
+  <!-- reference trajectory generator -->
+  <node pkg="final_proj" type="mpc_reference_generator.py" name="mpc_reference_generator" output="screen"
+        launch-prefix="bash -c 'sleep 20; exec $0 $@' ">
+    <param name="mode" value="$(arg ref_mode)"/>
+    <param name="rate_hz" value="10.0"/>
+    <param name="radius" value="1.2"/>
+    <param name="omega" value="0.18"/>
+    <param name="xy_min" value="-3.5"/>
+    <param name="xy_max" value="3.5"/>
+    <param name="segment_min_s" value="10.0"/>
+    <param name="segment_max_s" value="18.0"/>
+    <param name="min_goal_dist" value="1.2"/>
+    <param name="max_goal_dist" value="4.5"/>
+    <param name="seed" value="43"/>
+  </node>
+
+  <!-- online tracking MPC -->
+  <node pkg="final_proj" type="mpc_tracking_controller.py" name="mpc_tracking_controller" output="screen"
+        launch-prefix="bash -c 'sleep 20; exec $0 $@' ">
+    <param name="rate_hz" value="10.0"/>
+    <param name="dt" value="0.1"/>
+    <param name="horizon_steps" value="16"/>
+    <param name="v_min" value="0.0"/>
+    <param name="v_max" value="0.22"/>
+    <param name="w_min" value="-1.4"/>
+    <param name="w_max" value="1.4"/>
+    <param name="w_pos" value="4.0"/>
+    <param name="w_yaw" value="0.35"/>
+    <param name="publish_to_cmd_vel" value="true"/>
+  </node>
+
+  <!-- recorder -->
+  <node pkg="final_proj" type="collect_mpc_data_empty_world.py" name="collect_mpc_data_world" output="screen"
+        launch-prefix="bash -c 'sleep 22; exec $0 $@' ">
+    <param name="output_csv" value="$(arg output_csv)"/>
+    <param name="sample_hz" value="20.0"/>
+    <param name="cmd_topic" value="/mpc_cmd_vel"/>
+    <param name="ref_topic" value="/reference_pose"/>
+    <param name="odom_topic" value="/odom"/>
+  </node>
+
+</launch>

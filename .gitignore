@@ -1,0 +1,11 @@
+src_ref
+.claude
+build/
+devel/
+src/final_proj/logs
+src/final_proj/.codex
+src/final_proj/.agents
+src/final_proj/__pycache__
+src/final_proj/models/datasets/
+src/final_proj/models/*.h5
+src/final_proj/models/*.npz

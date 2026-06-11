@@ -1,0 +1,10 @@
+data_world=empty.world
+label_source=tracking_mpc
+controller_type=feedforward_dnn
+feature_type=relative_body_goal_v1
+model_file=trained_model_ros.h5
+num_samples=10054
+x_range=[-3.602,3.568]
+y_range=[-3.128,3.119]
+goal_x_range=[-3.500,3.500]
+goal_y_range=[-3.000,3.000]

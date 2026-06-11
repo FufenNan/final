@@ -1,0 +1,39 @@
+<launch>
+  <arg name="gui" default="false"/>
+  <arg name="world" default="house"/>
+  <arg name="x_pos" default="-3.0"/>
+  <arg name="y_pos" default="1.0"/>
+  <arg name="model_name" default="ros"/>  <!-- "ros", "house", "world", "combined", "all" -->
+
+  <!-- 1. Gazebo -->
+  <include file="$(find final_proj)/launch/turtlebot3_house_headless.launch">
+    <arg name="gui" value="$(arg gui)"/>
+    <arg name="x_pos" value="$(arg x_pos)"/>
+    <arg name="y_pos" value="$(arg y_pos)"/>
+  </include>
+
+  <!-- 2. Hector SLAM -->
+  <include file="$(find turtlebot3_slam)/launch/turtlebot3_hector.launch"/>
+
+  <!-- 3. Reference final_project_manager (RRT + frontier + waypoint selection) -->
+  <node pkg="final_proj" type="final_project_manager.py"
+        name="final_project_manager" output="screen"
+        launch-prefix="bash -c 'sleep 25; exec $0 $@' ">
+    <param name="global_frame" value="map"/>
+    <param name="base_frame" value="base_footprint"/>
+    <param name="robot_radius" value="0.18"/>
+    <param name="goal_tolerance" value="0.35"/>
+    <param name="goal_timeout" value="25.0"/>
+    <param name="seed" value="42"/>
+    <param name="min_frontier_distance" value="0.0"/>
+    <param name="max_frontier_distance" value="99.0"/>
+  </node>
+
+  <!-- 4. User's NN controller -->
+  <node pkg="final_proj" type="nn_controller.py"
+        name="nncontroller" output="screen"
+        launch-prefix="bash -c 'sleep 30; exec $0 $@' ">
+    <param name="model_name" value="$(arg model_name)"/>
+  </node>
+
+</launch>
