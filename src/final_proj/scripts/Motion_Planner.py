@@ -6,13 +6,19 @@ import numpy as np
 from collections import deque
 import tf2_ros
 from geometry_msgs.msg import Point, PointStamped
-from std_msgs.msg import Float64MultiArray
+from std_msgs.msg import Float32, Float64MultiArray
 from nav_msgs.msg import Odometry, OccupancyGrid
 from tf.transformations import euler_from_quaternion
 from visualization_msgs.msg import Marker, MarkerArray
 
+try:
+    import cv2
+except ImportError:
+    cv2 = None
+
 received_trajectory = False
 trajectory_points = []
+trajectory_truncated = False
 
 current_x = 0.0
 current_y = 0.0
@@ -30,6 +36,8 @@ map_ready = False
 tf_buffer = None
 frontier_marker_pub = None
 selected_goal_marker_pub = None
+exploration_status_pub = None
+exploration_percent_pub = None
 
 blacklisted_goals = []
 recent_reached_goals = deque(maxlen=200)
@@ -40,6 +48,7 @@ goal_max_x = float("inf")
 goal_min_y = -float("inf")
 goal_max_y = float("inf")
 clicked_region_points = []
+last_coverage_stats = None
 
 
 def wrap_to_pi(angle):
@@ -82,6 +91,116 @@ def map_callback(msg):
     map_height = msg.info.height
     map_grid = np.array(msg.data, dtype=np.int16).reshape((map_height, map_width))
     map_ready = True
+    publish_exploration_status()
+
+
+def coverage_window_slices():
+    if not map_ready:
+        return None
+
+    if not rospy.get_param("~coverage_use_goal_bounds", True) or not use_goal_bounds:
+        return slice(0, map_height), slice(0, map_width), "map"
+
+    min_x = min(goal_min_x, goal_max_x)
+    max_x = max(goal_min_x, goal_max_x)
+    min_y = min(goal_min_y, goal_max_y)
+    max_y = max(goal_min_y, goal_max_y)
+
+    x0 = int(math.floor((min_x - map_origin_x) / map_resolution))
+    x1 = int(math.ceil((max_x - map_origin_x) / map_resolution))
+    y0 = int(math.floor((min_y - map_origin_y) / map_resolution))
+    y1 = int(math.ceil((max_y - map_origin_y) / map_resolution))
+
+    x0 = max(0, min(map_width, x0))
+    x1 = max(0, min(map_width, x1))
+    y0 = max(0, min(map_height, y0))
+    y1 = max(0, min(map_height, y1))
+
+    if x1 <= x0 or y1 <= y0:
+        return slice(0, map_height), slice(0, map_width), "map"
+    return slice(y0, y1), slice(x0, x1), "bounds"
+
+
+def compute_exploration_coverage():
+    if not map_ready or map_grid is None:
+        return None
+
+    slices = coverage_window_slices()
+    if slices is None:
+        return None
+
+    y_slice, x_slice, scope = slices
+    roi = map_grid[y_slice, x_slice]
+    total = int(roi.size)
+    if total == 0:
+        return None
+
+    known = int(np.count_nonzero(roi >= 0))
+    free = int(np.count_nonzero(roi == 0))
+    occupied = int(np.count_nonzero(roi > 0))
+    unknown = total - known
+    cell_area = map_resolution * map_resolution
+    percent = 100.0 * known / float(total)
+
+    return {
+        "scope": scope,
+        "percent": percent,
+        "total_cells": total,
+        "known_cells": known,
+        "free_cells": free,
+        "occupied_cells": occupied,
+        "unknown_cells": unknown,
+        "known_area": known * cell_area,
+        "free_area": free * cell_area,
+        "occupied_area": occupied * cell_area,
+        "unknown_area": unknown * cell_area,
+        "total_area": total * cell_area,
+    }
+
+
+def publish_exploration_status():
+    global last_coverage_stats
+
+    stats = compute_exploration_coverage()
+    if stats is None:
+        return
+    last_coverage_stats = stats
+
+    if exploration_percent_pub is not None:
+        exploration_percent_pub.publish(Float32(data=stats["percent"]))
+
+    if exploration_status_pub is None:
+        return
+
+    marker = make_marker(
+        0, "exploration_status", Marker.TEXT_VIEW_FACING,
+        (1.0, 1.0, 1.0, 1.0), (0.0, 0.0, 0.28)
+    )
+    marker.lifetime = rospy.Duration(1.5)
+
+    if update_robot_pose_from_tf():
+        marker.pose.position.x = current_x
+        marker.pose.position.y = current_y + 0.65
+    else:
+        marker.pose.position.x = map_origin_x + 0.5 * map_width * map_resolution
+        marker.pose.position.y = map_origin_y + 0.5 * map_height * map_resolution
+    marker.pose.position.z = 0.35
+
+    marker.text = (
+        "Explored: {percent:.1f}% ({scope})\n"
+        "Known: {known_area:.1f}/{total_area:.1f} m^2\n"
+        "Free: {free_area:.1f}  Occupied: {occupied_area:.1f}"
+    ).format(**stats)
+    exploration_status_pub.publish(marker)
+
+    rospy.loginfo_throttle(
+        5.0,
+        "Exploration coverage: %.1f%% (%s, known %.1f / %.1f m^2)",
+        stats["percent"],
+        stats["scope"],
+        stats["known_area"],
+        stats["total_area"],
+    )
 
 
 def clicked_point_callback(msg):
@@ -117,6 +236,7 @@ def clicked_point_callback(msg):
             "RViz exploration bounds set: x=[%.2f, %.2f], y=[%.2f, %.2f]",
             goal_min_x, goal_max_x, goal_min_y, goal_max_y
         )
+        publish_exploration_status()
 
     if n >= 5:
         rospy.loginfo(
@@ -127,7 +247,7 @@ def clicked_point_callback(msg):
 
 
 def trajectory_callback(msg):
-    global received_trajectory, trajectory_points
+    global received_trajectory, trajectory_points, trajectory_truncated
 
     data = list(msg.data)
 
@@ -136,6 +256,7 @@ def trajectory_callback(msg):
         return
 
     trajectory_points = []
+    trajectory_truncated = False
     for i in range(0, len(data), 2):
         x = data[i]
         y = data[i + 1]
@@ -147,6 +268,60 @@ def trajectory_callback(msg):
     print("\nTrajectory points (world coordinates):")
     for i, (x, y) in enumerate(trajectory_points):
         print("Point {}: ({:.3f}, {:.3f})".format(i + 1, x, y))
+
+
+def trajectory_length(points):
+    if len(points) < 2:
+        return 0.0
+
+    total = 0.0
+    for i in range(1, len(points)):
+        total += math.hypot(points[i][0] - points[i - 1][0], points[i][1] - points[i - 1][1])
+    return total
+
+
+def truncate_trajectory_to_horizon(max_length):
+    global trajectory_points, trajectory_truncated
+
+    if max_length <= 0.0 or len(trajectory_points) < 2:
+        trajectory_truncated = False
+        return
+
+    total_length = trajectory_length(trajectory_points)
+    if total_length <= max_length:
+        trajectory_truncated = False
+        return
+
+    truncated = [trajectory_points[0]]
+    travelled = 0.0
+
+    for i in range(1, len(trajectory_points)):
+        x0, y0 = trajectory_points[i - 1]
+        x1, y1 = trajectory_points[i]
+        seg_len = math.hypot(x1 - x0, y1 - y0)
+        if seg_len < 1e-6:
+            continue
+
+        if travelled + seg_len >= max_length:
+            ratio = (max_length - travelled) / seg_len
+            ratio = max(0.0, min(1.0, ratio))
+            truncated.append((x0 + ratio * (x1 - x0), y0 + ratio * (y1 - y0)))
+            break
+
+        truncated.append((x1, y1))
+        travelled += seg_len
+
+    if len(truncated) < 2:
+        truncated = trajectory_points[:2]
+
+    trajectory_points = truncated
+    trajectory_truncated = True
+    rospy.loginfo(
+        "Trajectory truncated to local %.2fm horizon (%d waypoints kept, original length %.2fm).",
+        max_length,
+        len(trajectory_points),
+        total_length,
+    )
 
 
 def world_to_grid(x, y):
@@ -329,19 +504,119 @@ def cluster_frontiers(frontier_mask, min_cluster_size=3):
     return clusters
 
 
+def obstacle_clearance_map():
+    if not map_ready:
+        return None
+
+    if cv2 is None:
+        rospy.logwarn_throttle(
+            10.0,
+            "OpenCV is unavailable; frontier obstacle-clearance filtering is disabled.",
+        )
+        return None
+
+    occupied = (map_grid > 0)
+
+    known_obstacle_free = np.ones((map_height, map_width), dtype=np.uint8)
+    known_obstacle_free[occupied] = 0
+    return cv2.distanceTransform(known_obstacle_free, cv2.DIST_L2, 5) * map_resolution
+
+
+def nearest_reachable_seed(free_mask, start_cell, max_radius=12):
+    if start_cell is None:
+        return None
+
+    sx, sy = start_cell
+    if 0 <= sx < map_width and 0 <= sy < map_height and free_mask[sy, sx]:
+        return sx, sy
+
+    for radius in range(1, max_radius + 1):
+        x0 = max(0, sx - radius)
+        x1 = min(map_width - 1, sx + radius)
+        y0 = max(0, sy - radius)
+        y1 = min(map_height - 1, sy + radius)
+        best = None
+        best_d2 = float("inf")
+
+        for y in range(y0, y1 + 1):
+            for x in range(x0, x1 + 1):
+                if x not in (x0, x1) and y not in (y0, y1):
+                    continue
+                if not free_mask[y, x]:
+                    continue
+                d2 = (x - sx) ** 2 + (y - sy) ** 2
+                if d2 < best_d2:
+                    best = (x, y)
+                    best_d2 = d2
+        if best is not None:
+            return best
+
+    return None
+
+
+def reachable_free_mask():
+    if not map_ready:
+        return None
+
+    free = (map_grid == 0)
+
+    inflation_cells = rospy.get_param("~reachable_obstacle_inflation_cells", 1)
+    if cv2 is not None and inflation_cells > 0:
+        kernel_size = 2 * int(inflation_cells) + 1
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size))
+        inflated_occupied = cv2.dilate((map_grid > 0).astype(np.uint8), kernel).astype(bool)
+        free = free & (~inflated_occupied)
+
+    seed = nearest_reachable_seed(free, world_to_grid(current_x, current_y))
+    if seed is None:
+        rospy.logwarn_throttle(
+            5.0,
+            "Could not find a reachable free seed near robot; frontier reachability filter disabled.",
+        )
+        return None
+
+    reachable = np.zeros((map_height, map_width), dtype=bool)
+    q = deque([seed])
+    reachable[seed[1], seed[0]] = True
+    neighbors = [(-1, 0), (1, 0), (0, -1), (0, 1)]
+
+    while q:
+        cx, cy = q.popleft()
+        for dx, dy in neighbors:
+            nx = cx + dx
+            ny = cy + dy
+            if nx < 0 or nx >= map_width or ny < 0 or ny >= map_height:
+                continue
+            if reachable[ny, nx] or not free[ny, nx]:
+                continue
+            reachable[ny, nx] = True
+            q.append((nx, ny))
+
+    return reachable
+
+
 def pick_frontier_goal():
     frontier_mask = build_frontier_mask()
     if frontier_mask is None:
         return None
 
+    reachable = reachable_free_mask()
+    if reachable is not None:
+        frontier_mask = frontier_mask & reachable
+
     prune_recent_goals(cooldown_s=45.0)
     prune_blacklisted_goals(ttl_s=50.0)
 
-    clusters = cluster_frontiers(frontier_mask)
+    min_cluster_size = rospy.get_param("~min_frontier_cluster_size", 8)
+    min_goal_clearance = rospy.get_param("~min_goal_clearance", 0.32)
+    clusters = cluster_frontiers(frontier_mask, min_cluster_size=min_cluster_size)
     if not clusters:
         return None
 
-    min_goal_dist = 0.45
+    clearance = obstacle_clearance_map()
+
+    min_goal_dist = rospy.get_param("~min_frontier_goal_dist", 0.45)
+    max_goal_dist = rospy.get_param("~max_frontier_goal_dist", 1.8)
     candidates = []
 
     for cells in clusters:
@@ -350,11 +625,27 @@ def pick_frontier_goal():
         cx = int(round(sum(xs) / float(len(xs))))
         cy = int(round(sum(ys) / float(len(ys))))
 
+        usable_cells = []
+        for cell in cells:
+            gx_cell, gy_cell = cell
+            if reachable is not None and not reachable[gy_cell, gx_cell]:
+                continue
+            cell_clearance = float(clearance[gy_cell, gx_cell]) if clearance is not None else min_goal_clearance
+            if cell_clearance >= min_goal_clearance:
+                usable_cells.append((cell, cell_clearance))
+
+        if not usable_cells:
+            continue
+
         # Cluster centroids can fall into an unknown/occupied cell for curved
-        # frontiers.  Pick an actual frontier free cell nearest the centroid.
-        gx_cell, gy_cell = min(
-            cells,
-            key=lambda c: (c[0] - cx) ** 2 + (c[1] - cy) ** 2
+        # frontiers. Pick a frontier cell with enough obstacle clearance while
+        # staying close to the cluster center.
+        (gx_cell, gy_cell), cell_clearance = min(
+            usable_cells,
+            key=lambda item: (
+                (item[0][0] - cx) ** 2 + (item[0][1] - cy) ** 2
+                - 16.0 * (item[1] / max(map_resolution, 1e-6))
+            )
         )
 
         gx, gy = grid_to_world(gx_cell, gy_cell)
@@ -369,7 +660,8 @@ def pick_frontier_goal():
         # Lower score is better. Keep distance relevant, but give meaningful
         # preference to larger frontier clusters so the robot leaves a room
         # instead of repeatedly cleaning up tiny nearby boundary fragments.
-        score = dist - 0.008 * info_gain
+        clearance_bonus = min(cell_clearance, 0.8)
+        score = 1.6 * dist - 0.003 * info_gain - 0.25 * clearance_bonus
         candidates.append((score, gx, gy, info_gain, dist))
 
     if not candidates:
@@ -380,6 +672,18 @@ def pick_frontier_goal():
         )
         publish_frontier_markers([])
         return None
+
+    local_candidates = [item for item in candidates if item[4] <= max_goal_dist]
+    if local_candidates:
+        candidates = local_candidates
+    else:
+        rospy.logwarn_throttle(
+            5.0,
+            "No frontier within %.1fm; falling back to nearest reachable frontier.",
+            max_goal_dist,
+        )
+        candidates.sort(key=lambda item: item[4])
+        candidates = candidates[:8]
 
     candidates.sort(key=lambda item: item[0])
 
@@ -446,11 +750,12 @@ def follow_trajectory(ref_pub):
     # Keep intermediate waypoint tolerance slightly relaxed to avoid
     # oscillation/stalling on dense paths, while preserving tighter final goal
     # convergence for the last point.
-    waypoint_tol_mid = 0.24
-    waypoint_tol_final = 0.35
+    waypoint_tol_mid = rospy.get_param("~waypoint_tol_mid", 0.18)
+    waypoint_tol_final = rospy.get_param("~waypoint_tol_final", 0.25)
     progress_eps = 0.03
     no_progress_timeout_mid = 6.0
     no_progress_timeout_final = 8.0
+    max_consecutive_stalls = rospy.get_param("~max_consecutive_stalls", 2)
     rate = rospy.Rate(10)
     n = len(trajectory_points)
     consecutive_stalls = 0
@@ -508,7 +813,7 @@ def follow_trajectory(ref_pub):
 
         if stalled:
             consecutive_stalls += 1
-            if consecutive_stalls >= 3:
+            if consecutive_stalls >= max_consecutive_stalls:
                 rospy.logwarn("Detected %d consecutive stalled waypoints. Aborting this trajectory for replanning.",
                               consecutive_stalls)
                 break
@@ -518,10 +823,11 @@ def follow_trajectory(ref_pub):
 
 
 def request_rrt_path(start_goal_pub, x_goal, y_goal):
-    global received_trajectory, trajectory_points
+    global received_trajectory, trajectory_points, trajectory_truncated
 
     received_trajectory = False
     trajectory_points = []
+    trajectory_truncated = False
 
     if not update_robot_pose_from_tf():
         rospy.logwarn("TF map->base_footprint unavailable. Cannot request RRT path yet.")
@@ -539,6 +845,8 @@ def request_rrt_path(start_goal_pub, x_goal, y_goal):
     rate = rospy.Rate(10)
     while not rospy.is_shutdown():
         if received_trajectory and len(trajectory_points) >= 2:
+            max_exec_len = rospy.get_param("~max_local_path_execution_length", 0.9)
+            truncate_trajectory_to_horizon(max_exec_len)
             return True
         if received_trajectory and len(trajectory_points) < 2:
             rospy.logwarn("Received degenerate trajectory with fewer than 2 waypoints")
@@ -552,6 +860,7 @@ def request_rrt_path(start_goal_pub, x_goal, y_goal):
 def main():
     global blacklisted_goals, tf_buffer, frontier_marker_pub, selected_goal_marker_pub
     global use_goal_bounds, goal_min_x, goal_max_x, goal_min_y, goal_max_y
+    global exploration_status_pub, exploration_percent_pub, trajectory_truncated
 
     rospy.init_node("Motion_Planner", anonymous=False)
 
@@ -559,13 +868,17 @@ def main():
     ref_pub = rospy.Publisher("/reference_pose", Float64MultiArray, queue_size=10)
     frontier_marker_pub = rospy.Publisher("/frontier_markers", MarkerArray, queue_size=2)
     selected_goal_marker_pub = rospy.Publisher("/selected_frontier", Marker, queue_size=2)
+    exploration_status_pub = rospy.Publisher("/exploration_status", Marker, queue_size=2)
+    exploration_percent_pub = rospy.Publisher("/exploration_coverage_percent", Float32, queue_size=2)
 
     tf_buffer = tf2_ros.Buffer()
     tf2_ros.TransformListener(tf_buffer)
 
     rospy.Subscriber("/trajectory", Float64MultiArray, trajectory_callback)
     rospy.Subscriber("/odom", Odometry, odom_callback)
-    rospy.Subscriber("/map", OccupancyGrid, map_callback)
+    map_topic = rospy.get_param("~map_topic", "/map_filtered")
+    rospy.Subscriber(map_topic, OccupancyGrid, map_callback)
+    rospy.loginfo("Motion_Planner listening for occupancy grid on %s", map_topic)
     if rospy.get_param("~use_rviz_region", False):
         rospy.Subscriber("/clicked_point", PointStamped, clicked_point_callback)
         rospy.loginfo("RViz Publish Point exploration-region input enabled")
@@ -597,6 +910,7 @@ def main():
             rospy.logwarn_throttle(2.0, "Waiting for TF map->base_footprint ...")
             rospy.sleep(0.2)
             continue
+        publish_exploration_status()
 
         goal = pick_frontier_goal()
         if goal is None:
@@ -626,6 +940,13 @@ def main():
 
         update_robot_pose_from_tf()
         final_dist = math.hypot(current_x - x_goal, current_y - y_goal)
+        if trajectory_truncated and final_reached:
+            rospy.loginfo(
+                "Completed local path segment toward frontier; replanning from updated pose instead of chasing far goal."
+            )
+            rospy.sleep(0.2)
+            continue
+
         if (not final_reached) or final_dist > 0.6:
             rospy.logwarn(
                 "Could not approach frontier closely (final_reached=%s, final_dist=%.2f). Blacklisting.",

@@ -130,6 +130,29 @@ class NNController:
         self.right_min = float("inf")
         self.escape_until = 0.0
         self.escape_turn_dir = 1.0
+        self.escape_linear = 0.0
+        self.escape_angular = 0.0
+        self.last_escape_time = 0.0
+        self.escape_count = 0
+        self.recovery_stage = 0
+        self.recovery_until = 0.0
+        self.recovery_linear = 0.0
+        self.recovery_angular = 0.0
+        self.recovery_turn_dir = 1.0
+        self.recovery_count = 0
+        self.last_motion_pose = None
+        self.last_motion_time = 0.0
+        self.last_goal_xy = None
+        self.max_angular_speed = rospy.get_param("~max_angular_speed", 0.65)
+        self.front_stop_dist = rospy.get_param("~front_stop_dist", 0.32)
+        self.side_stop_dist = rospy.get_param("~side_stop_dist", 0.12)
+        self.side_scrape_dist = rospy.get_param("~side_scrape_dist", 0.10)
+        self.side_slow_dist = rospy.get_param("~side_slow_dist", 0.22)
+        self.slow_dist = rospy.get_param("~slow_dist", 0.62)
+        self.stuck_timeout = rospy.get_param("~stuck_timeout", 2.8)
+        self.stuck_move_epsilon = rospy.get_param("~stuck_move_epsilon", 0.045)
+        self.recovery_back_duration = rospy.get_param("~recovery_back_duration", 1.45)
+        self.recovery_turn_duration = rospy.get_param("~recovery_turn_duration", 1.0)
         self.use_heading_stabilizer = rospy.get_param("~use_heading_stabilizer", False)
         self.use_progress_assist = rospy.get_param("~use_progress_assist", True)
         self.use_bearing_heading_feature = rospy.get_param("~use_bearing_heading_feature", True)
@@ -219,12 +242,108 @@ class NNController:
         gtheta = float(msg.data[2])
         self.goal_mode = int(msg.data[3]) if len(msg.data) >= 4 else 1
         self.goal_pose = np.array([gx, gy, gtheta])
+        goal_xy = np.array([gx, gy])
+        if self.last_goal_xy is None or np.linalg.norm(goal_xy - self.last_goal_xy) > 0.20:
+            self.reset_stuck_monitor()
+            self.last_goal_xy = goal_xy
         rospy.loginfo_throttle(
             1.0,
             f"[nncontroller] Tracking goal: ({gx:.2f}, {gy:.2f}, {gtheta:.2f}) mode={self.goal_mode}"
         )
 
     # -------------------------------------------------------------- #
+    def reset_stuck_monitor(self):
+        if self.pose is None:
+            return
+        self.last_motion_pose = self.pose[:2].copy()
+        self.last_motion_time = rospy.Time.now().to_sec()
+
+    def recovery_command(self):
+        if self.recovery_stage == 0:
+            return None
+
+        now = rospy.Time.now().to_sec()
+        if now < self.recovery_until:
+            return self.recovery_linear, self.recovery_angular
+
+        if self.recovery_stage == 1:
+            self.recovery_stage = 2
+            self.recovery_until = now + self.recovery_turn_duration
+            self.recovery_linear = 0.0
+            self.recovery_angular = self.recovery_turn_dir * min(0.50, self.max_angular_speed)
+            rospy.logwarn(
+                "[nncontroller] Stuck recovery turn: v=%.2f w=%.2f.",
+                self.recovery_linear,
+                self.recovery_angular,
+            )
+            return self.recovery_linear, self.recovery_angular
+
+        self.recovery_stage = 0
+        self.recovery_linear = 0.0
+        self.recovery_angular = 0.0
+        self.reset_stuck_monitor()
+        return None
+
+    def start_stuck_recovery(self):
+        now = rospy.Time.now().to_sec()
+        self.recovery_count += 1
+
+        if self.scan_ready:
+            left_clearance = min(self.front_left_min, self.left_min)
+            right_clearance = min(self.front_right_min, self.right_min)
+            if left_clearance < right_clearance:
+                self.recovery_turn_dir = -1.0
+            elif right_clearance < left_clearance:
+                self.recovery_turn_dir = 1.0
+            else:
+                self.recovery_turn_dir *= -1.0
+        else:
+            self.recovery_turn_dir *= -1.0
+
+        self.recovery_stage = 1
+        self.recovery_until = now + self.recovery_back_duration
+        self.recovery_linear = -0.14
+        self.recovery_angular = 0.0
+        self.last_motion_time = now
+        if self.pose is not None:
+            self.last_motion_pose = self.pose[:2].copy()
+
+        rospy.logwarn(
+            "[nncontroller] Stuck detected: commanded motion but pose did not move. "
+            "Recovery #%d backing up: v=%.2f w=%.2f.",
+            self.recovery_count,
+            self.recovery_linear,
+            self.recovery_angular,
+        )
+        return self.recovery_linear, self.recovery_angular
+
+    def maybe_start_stuck_recovery(self, v, w):
+        if self.pose is None or self.goal_pose is None:
+            return None
+        if self.recovery_stage != 0:
+            return None
+
+        dist_to_goal = float(np.linalg.norm(self.pose[:2] - self.goal_pose[:2]))
+        if dist_to_goal < max(GOAL_TOL, 0.30):
+            self.reset_stuck_monitor()
+            return None
+
+        now = rospy.Time.now().to_sec()
+        if self.last_motion_pose is None:
+            self.reset_stuck_monitor()
+            return None
+
+        moved = float(np.linalg.norm(self.pose[:2] - self.last_motion_pose))
+        if moved > self.stuck_move_epsilon:
+            self.last_motion_pose = self.pose[:2].copy()
+            self.last_motion_time = now
+            return None
+
+        commanded_motion = abs(v) > 0.055 or abs(w) > 0.30
+        if commanded_motion and now - self.last_motion_time > self.stuck_timeout:
+            return self.start_stuck_recovery()
+        return None
+
     def build_input(self):
         """Build the same relative features used by train_nn_from_mpc_csv.py."""
         x, y, theta    = self.pose
@@ -300,7 +419,7 @@ class NNController:
         steer = float(np.clip(1.35 * bearing_error, -1.35, 1.35))
 
         if abs_bearing > 1.25:
-            assisted_v = 0.0
+            assisted_v = 0.03
         elif abs_bearing > 0.75:
             assisted_v = 0.055
         else:
@@ -319,17 +438,13 @@ class NNController:
             return v, w
 
         now = rospy.Time.now().to_sec()
-        stop_dist = 0.27
-        side_stop_dist = 0.14
-        side_scrape_dist = 0.115
-        side_slow_dist = 0.22
-        slow_dist = 0.50
-        reverse_speed = -0.11
-        escape_turn = 1.10
-        escape_duration = 1.35
-
+        stop_dist = self.front_stop_dist
+        side_stop_dist = self.side_stop_dist
+        side_scrape_dist = self.side_scrape_dist
+        side_slow_dist = self.side_slow_dist
+        slow_dist = self.slow_dist
         if now < self.escape_until:
-            return reverse_speed, self.escape_turn_dir * escape_turn
+            return self.escape_linear, self.escape_angular
 
         front_blocked = self.front_min < stop_dist
         left_clearance = min(self.front_left_min, self.left_min)
@@ -340,23 +455,45 @@ class NNController:
         side_pinched = left_close and right_close
 
         if front_blocked or side_pinched or side_scraping:
+            if now - self.last_escape_time < 6.0:
+                self.escape_count += 1
+            else:
+                self.escape_count = 1
+            self.last_escape_time = now
+
             if left_clearance < right_clearance:
                 self.escape_turn_dir = -1.0
             elif right_clearance < left_clearance:
                 self.escape_turn_dir = 1.0
             else:
                 self.escape_turn_dir = -1.0 if self.front_left_min < self.front_right_min else 1.0
+
+            if self.escape_count >= 3:
+                self.escape_linear = -0.13
+                self.escape_angular = 0.0
+                escape_duration = 1.7
+            elif front_blocked or side_pinched:
+                self.escape_linear = -0.12
+                self.escape_angular = self.escape_turn_dir * min(0.38, self.max_angular_speed)
+                escape_duration = 1.15
+            else:
+                self.escape_linear = -0.09
+                self.escape_angular = self.escape_turn_dir * min(0.50, self.max_angular_speed)
+                escape_duration = 1.0
             self.escape_until = now + escape_duration
             rospy.logwarn_throttle(
                 1.0,
-                "[nncontroller] Obstacle close front=%.2f fl=%.2f fr=%.2f left=%.2f right=%.2f: reversing to escape.",
+                "[nncontroller] Obstacle close front=%.2f fl=%.2f fr=%.2f left=%.2f right=%.2f: escape #%d v=%.2f w=%.2f.",
                 self.front_min,
                 self.front_left_min,
                 self.front_right_min,
                 self.left_min,
                 self.right_min,
+                self.escape_count,
+                self.escape_linear,
+                self.escape_angular,
             )
-            return reverse_speed, self.escape_turn_dir * escape_turn
+            return self.escape_linear, self.escape_angular
 
         if self.front_min < slow_dist and v > 0.0:
             ratio = (self.front_min - stop_dist) / max(1e-6, slow_dist - stop_dist)
@@ -376,6 +513,25 @@ class NNController:
 
         return v, w
 
+    def clamp_cmd(self, v, w):
+        angular_limit = self.max_angular_speed
+        speed = abs(v)
+        if speed < 0.04:
+            angular_limit = min(angular_limit, 0.60)
+        elif speed < 0.10:
+            angular_limit = min(angular_limit, 0.65)
+        elif speed < 0.16:
+            angular_limit = min(angular_limit, 0.58)
+        elif speed < 0.22:
+            angular_limit = min(angular_limit, 0.50)
+        else:
+            angular_limit = min(angular_limit, 0.45)
+
+        return (
+            float(np.clip(v, -V_MAX, V_MAX)),
+            float(np.clip(w, -angular_limit, angular_limit)),
+        )
+
     def run(self):
         while not rospy.is_shutdown():
             # Manager/RRT waypoints are in map frame, so use Hector SLAM TF as
@@ -386,17 +542,28 @@ class NNController:
                 self.rate.sleep()
                 continue
 
+            recovery = self.recovery_command()
+            if recovery is not None:
+                v, w = self.clamp_cmd(*recovery)
+                cmd = Twist()
+                cmd.linear.x = v
+                cmd.angular.z = w
+                self.cmd_pub.publish(cmd)
+                self.rate.sleep()
+                continue
+
             # Escape from contact before honoring goal tolerance. Otherwise a
             # near-wall waypoint can make the controller stop while touching.
             if self.scan_ready and (
-                self.front_min < 0.28
+                self.front_min < self.front_stop_dist
                 or (
-                    min(self.front_left_min, self.left_min) < 0.14
-                    and min(self.front_right_min, self.right_min) < 0.14
+                    min(self.front_left_min, self.left_min) < self.side_stop_dist
+                    and min(self.front_right_min, self.right_min) < self.side_stop_dist
                 )
-                or min(self.front_left_min, self.front_right_min, self.left_min, self.right_min) < 0.115
+                or min(self.front_left_min, self.front_right_min, self.left_min, self.right_min) < self.side_scrape_dist
             ):
                 v, w = self.apply_safety_filter(0.0, 0.0)
+                v, w = self.clamp_cmd(v, w)
                 cmd = Twist()
                 cmd.linear.x = v
                 cmd.angular.z = w
@@ -422,6 +589,11 @@ class NNController:
             if self.use_progress_assist:
                 v, w = self.assist_forward_progress(v, w)
             v, w = self.apply_safety_filter(v, w)
+            v, w = self.clamp_cmd(v, w)
+
+            recovery = self.maybe_start_stuck_recovery(v, w)
+            if recovery is not None:
+                v, w = self.clamp_cmd(*recovery)
 
             cmd = Twist()
             cmd.linear.x  = v

@@ -143,13 +143,13 @@ class OccupancyRRT:
                 int(round(nearest[1] + step_cells * math.sin(theta))),
             )
 
-            if not self.is_free(new_cell) or not self.line_is_free(nearest, new_cell):
+            if not self.is_free(new_cell) or not self.line_has_clearance(nearest, new_cell):
                 continue
 
             nodes.append(new_cell)
             parents.append(nearest_i)
 
-            if self.line_is_free(new_cell, goal):
+            if self.line_has_clearance(new_cell, goal):
                 nodes.append(goal)
                 parents.append(len(nodes) - 2)
                 path = []
@@ -188,11 +188,12 @@ class FinalProjectManager:
         self.global_frame = rospy.get_param("~global_frame", "map")
         self.robot_radius = rospy.get_param("~robot_radius", 0.18)
         self.goal_tolerance = rospy.get_param("~goal_tolerance", 0.35)
-        self.waypoint_spacing = rospy.get_param("~waypoint_spacing", 0.6)
+        self.waypoint_spacing = rospy.get_param("~waypoint_spacing", 0.35)
         self.replan_distance = rospy.get_param("~replan_distance", 0.45)
         self.goal_timeout = rospy.get_param("~goal_timeout", 25.0)
         self.stuck_check_period = rospy.get_param("~stuck_check_period", 2.0)
         self.stuck_distance = rospy.get_param("~stuck_distance", 0.06)
+        self.frontier_standoff = rospy.get_param("~frontier_standoff", 0.32)
         self.min_frontier_distance = rospy.get_param("~min_frontier_distance", 0.0)
         self.max_frontier_distance = rospy.get_param("~max_frontier_distance", 99.0)
         self.seed = rospy.get_param("~seed", 7)
@@ -258,8 +259,8 @@ class FinalProjectManager:
         occupied = data >= 50
         unknown = data < 0
 
-        # Add 3 cm extra clearance (≈1 cell at 5 cm res) to keep paths off walls
-        inflation = max(1, int(math.ceil((self.robot_radius + 0.03) / self.map_msg.info.resolution)))
+        inflation_extra = rospy.get_param("~inflation_extra", 0.0)
+        inflation = max(1, int(math.ceil((self.robot_radius + inflation_extra) / self.map_msg.info.resolution)))
         blocked = occupied
 
         if cv2 is not None:
@@ -347,15 +348,25 @@ class FinalProjectManager:
         candidates = self.target_candidates(robot_cell, clusters)
         return candidates[0] if candidates else None
 
-    def target_candidates(self, robot_cell, clusters, traversable=None):
+    def target_candidates(self, robot_cell, clusters, traversable=None, reachable=None, unknown=None):
         candidates = []
         rx, ry = robot_cell
         resolution = self.map_msg.info.resolution
+        unknown_distance = None
+        if unknown is not None and cv2 is not None:
+            known_mask = (~unknown).astype(np.uint8)
+            unknown_distance = cv2.distanceTransform(known_mask, cv2.DIST_L2, 5)
 
         for cluster in clusters:
             cx = int(round(sum(p[0] for p in cluster) / float(len(cluster))))
             cy = int(round(sum(p[1] for p in cluster) / float(len(cluster))))
-            target = self.cluster_target_cell(cluster, (cx, cy), traversable)
+            target = self.cluster_target_cell(
+                cluster,
+                (cx, cy),
+                traversable,
+                reachable=reachable,
+                unknown_distance=unknown_distance,
+            )
             if target is None:
                 continue
             distance = math.hypot(target[0] - rx, target[1] - ry) * resolution
@@ -372,26 +383,54 @@ class FinalProjectManager:
         candidates.sort(key=lambda item: item[0], reverse=True)
         return [target for _, target in candidates]
 
-    def cluster_target_cell(self, cluster, centroid, traversable):
+    def cluster_target_cell(self, cluster, centroid, traversable, reachable=None, unknown_distance=None):
         if traversable is None:
             return centroid
 
         width = traversable.shape[1]
         height = traversable.shape[0]
+        standoff_cells = max(2, int(round(self.frontier_standoff / self.map_msg.info.resolution)))
+        search_radius = max(standoff_cells + 2, int(round(0.85 / self.map_msg.info.resolution)))
+        cluster_set = set(cluster)
 
-        def cell_is_traversable(cell):
+        def cell_is_good(cell):
             x, y = cell
-            return 0 <= x < width and 0 <= y < height and traversable[y, x]
+            if not (0 <= x < width and 0 <= y < height):
+                return False
+            if not traversable[y, x]:
+                return False
+            if reachable is not None and not reachable[y, x]:
+                return False
+            if unknown_distance is not None and unknown_distance[y, x] < standoff_cells:
+                return False
+            return True
 
-        if cell_is_traversable(centroid):
-            return centroid
+        cx, cy = centroid
+        best = None
+        best_score = float("inf")
+        for y in range(max(0, cy - search_radius), min(height, cy + search_radius + 1)):
+            for x in range(max(0, cx - search_radius), min(width, cx + search_radius + 1)):
+                cell = (x, y)
+                if not cell_is_good(cell):
+                    continue
+                nearest_frontier_d2 = min((x - fx) ** 2 + (y - fy) ** 2 for fx, fy in cluster)
+                nearest_frontier_d = math.sqrt(nearest_frontier_d2)
+                if nearest_frontier_d > search_radius:
+                    continue
+                centroid_d = math.hypot(x - cx, y - cy)
+                visited_penalty = 8.0 if cell in self.visited_cells else 0.0
+                cluster_penalty = 4.0 if cell in cluster_set else 0.0
+                score = abs(nearest_frontier_d - standoff_cells) + 0.15 * centroid_d + visited_penalty + cluster_penalty
+                if score < best_score:
+                    best = cell
+                    best_score = score
 
-        candidates = sorted(
-            cluster,
-            key=lambda cell: (cell[0] - centroid[0]) ** 2 + (cell[1] - centroid[1]) ** 2,
-        )
+        if best is not None:
+            return best
+
+        candidates = sorted(cluster, key=lambda cell: (cell[0] - cx) ** 2 + (cell[1] - cy) ** 2)
         for cell in candidates:
-            if cell_is_traversable(cell):
+            if cell_is_good(cell):
                 return cell
         return None
 
@@ -471,6 +510,22 @@ class FinalProjectManager:
         reachable = self.reachable_mask(traversable, robot_cell)
         frontiers = self.frontier_cells(data, reachable)
         clusters = self.cluster_frontiers(frontiers)
+        relaxed_planning = False
+
+        if not clusters and rospy.get_param("~allow_relaxed_frontier_fallback", True):
+            raw_free = data == 0
+            relaxed_reachable = self.reachable_mask(raw_free, robot_cell)
+            relaxed_frontiers = self.frontier_cells(data, relaxed_reachable)
+            relaxed_clusters = self.cluster_frontiers(relaxed_frontiers)
+            if relaxed_clusters:
+                rospy.logwarn_throttle(
+                    5.0,
+                    "Inflated map found no reachable frontiers; using relaxed frontier candidates with %d clusters.",
+                    len(relaxed_clusters),
+                )
+                clusters = relaxed_clusters
+                relaxed_planning = True
+
         self.publish_frontiers(clusters)
 
         if not clusters:
@@ -495,12 +550,13 @@ class FinalProjectManager:
             )
             return []
 
-        targets = self.target_candidates(robot_cell, clusters, traversable)
+        targets = self.target_candidates(robot_cell, clusters, traversable, reachable=reachable, unknown=unknown)
         if not targets:
             rospy.logwarn_throttle(5.0, "No reachable frontier target passed the distance filters.")
             return []
 
-        planner = OccupancyRRT(traversable, self.rng, clearance_cells=2)
+        clearance_cells = 0 if relaxed_planning else rospy.get_param("~smooth_clearance_cells", 2)
+        planner = OccupancyRRT(traversable, self.rng, clearance_cells=clearance_cells)
         for target in targets[:20]:
             # Skip blacklisted (stuck-too-many-times) targets
             if target in self.stuck_targets and self.stuck_targets[target] >= self.MAX_STUCK_RETRIES:
@@ -527,17 +583,22 @@ class FinalProjectManager:
         return []
 
     def downsample_waypoints(self, path_cells):
-        if len(path_cells) <= 2:
+        if len(path_cells) <= 1:
             return path_cells
 
         out = [path_cells[0]]
-        last_x, last_y = self.cell_to_world(path_cells[0])
-        for cell in path_cells[1:-1]:
-            x, y = self.cell_to_world(cell)
-            if math.hypot(x - last_x, y - last_y) >= self.waypoint_spacing:
-                out.append(cell)
-                last_x, last_y = x, y
-        out.append(path_cells[-1])
+        max_step_cells = max(1, int(round(self.waypoint_spacing / self.map_msg.info.resolution)))
+        for a, b in zip(path_cells[:-1], path_cells[1:]):
+            dx = b[0] - a[0]
+            dy = b[1] - a[1]
+            steps = max(1, int(math.ceil(math.hypot(dx, dy) / float(max_step_cells))))
+            for i in range(1, steps + 1):
+                cell = (
+                    int(round(a[0] + dx * i / float(steps))),
+                    int(round(a[1] + dy * i / float(steps))),
+                )
+                if cell != out[-1]:
+                    out.append(cell)
         return out
 
     def run(self):
@@ -593,6 +654,8 @@ class FinalProjectManager:
                     continue
                 wx, wy = self.cell_to_world(self.current_path[self.current_waypoint])
                 self.publish_reference(wx, wy)
+                self.last_pose_for_stuck = pose
+                self.last_time_for_stuck = rospy.Time.now()
 
             # Track visited cells (for backtracking penalty)
             if self.map_msg is not None:

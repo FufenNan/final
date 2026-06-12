@@ -70,6 +70,20 @@ def map_callback(msg):
     occupancygrid_to_image(msg)
 
 
+def build_planning_map(inflation_radius):
+    inflation_px = max(1, int(inflation_radius / resolution))
+    kernel = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE, (2 * inflation_px + 1, 2 * inflation_px + 1)
+    )
+
+    occupied_mask = (map_img == 0).astype(np.uint8) * 255
+    inflated_occupied = cv2.dilate(occupied_mask, kernel)
+
+    planning_map = map_img.copy()
+    planning_map[inflated_occupied > 0] = 0
+    return planning_map
+
+
 def start_goal_callback(msg):
     global map_img, resolution, origin, trajectory_pub, path_pub
 
@@ -93,21 +107,45 @@ def start_goal_callback(msg):
         # Inflate only known occupied cells so frontiers remain reachable.
         # Unknown cells are kept as unknown rather than being expanded into
         # surrounding free space, which would otherwise block exploration.
-        inflation_radius = rospy.get_param("~inflation_radius", 0.15)
-        inflation_px = max(2, int(inflation_radius / resolution))
-        kernel = cv2.getStructuringElement(
-            cv2.MORPH_ELLIPSE, (2 * inflation_px + 1, 2 * inflation_px + 1)
-        )
+        inflation_radius = rospy.get_param("~inflation_radius", 0.28)
+        fallback_radius = rospy.get_param("~narrow_passage_inflation_radius", 0.22)
+        allow_fallback = rospy.get_param("~allow_narrow_passage_fallback", True)
+        attempts = [inflation_radius]
+        if allow_fallback and fallback_radius < inflation_radius:
+            attempts.append(fallback_radius)
 
-        occupied_mask = (map_img == 0).astype(np.uint8) * 255
-        inflated_occupied = cv2.dilate(occupied_mask, kernel)
+        last_error = None
+        result = None
+        used_radius = inflation_radius
+        for attempt_radius in attempts:
+            planning_map = build_planning_map(attempt_radius)
+            try:
+                candidate = rrt_pathfinder(start, goal, planning_map, resolution, origin)
+            except Exception as exc:
+                last_error = exc
+                rospy.logwarn(
+                    "RRT attempt failed with inflation %.2fm: %s",
+                    attempt_radius,
+                    str(exc),
+                )
+                continue
 
-        planning_map = map_img.copy()
-        planning_map[inflated_occupied > 0] = 0
+            _, _, _, _, reached_goal = candidate
+            result = candidate
+            used_radius = attempt_radius
+            if reached_goal or attempt_radius == attempts[-1]:
+                break
+            rospy.logwarn(
+                "RRT only found a partial path with inflation %.2fm; retrying narrow-passage inflation %.2fm.",
+                attempt_radius,
+                attempts[-1],
+            )
 
-        start_px, goal_px, path_px, path_world, reached_goal = rrt_pathfinder(
-            start, goal, planning_map, resolution, origin
-        )
+        if result is None:
+            raise last_error if last_error is not None else RuntimeError("RRT failed")
+
+        start_px, goal_px, path_px, path_world, reached_goal = result
+        rospy.loginfo("RRT used obstacle inflation radius %.2fm", used_radius)
 
         rospy.loginfo("Start px: %s", str(start_px))
         rospy.loginfo("Goal px: %s", str(goal_px))
@@ -193,13 +231,14 @@ def main():
 
     rospy.init_node("RRT_node", anonymous=False)
 
-    rospy.Subscriber("/map", OccupancyGrid, map_callback)
+    map_topic = rospy.get_param("~map_topic", "/map_filtered")
+    rospy.Subscriber(map_topic, OccupancyGrid, map_callback)
     rospy.Subscriber("/start_goal", Float64MultiArray, start_goal_callback)
 
     trajectory_pub = rospy.Publisher("/trajectory", Float64MultiArray, queue_size=10)
     path_pub = rospy.Publisher("/rrt_path", Path, queue_size=10)
 
-    rospy.loginfo("RRT_node started.")
+    rospy.loginfo("RRT_node started. Listening for occupancy grid on %s", map_topic)
     rospy.spin()
 
 

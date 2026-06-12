@@ -24,6 +24,10 @@ catkin_install_python(PROGRAMS
   scripts/nn_controller.py
   scripts/pidcontroller.py
   scripts/train_nn_from_mpc_csv.py
+  scripts/rrt_star_planner.py
+  scripts/frontier_explorer.py
+  scripts/scan_filter_node.py
+  scripts/map_filter_node.py
   DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
 )
 
