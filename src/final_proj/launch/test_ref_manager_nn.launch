@@ -4,6 +4,7 @@
   <arg name="x_pos" default="-3.0"/>
   <arg name="y_pos" default="1.0"/>
   <arg name="model_name" default="ros"/>  <!-- "ros", "house", "world", "combined", "all" -->
+  <arg name="network_type" default="relative"/>  <!-- "relative" or "raw_state" -->
 
   <!-- 1. Gazebo -->
   <include file="$(find final_proj)/launch/turtlebot3_house_headless.launch">
@@ -34,6 +35,7 @@
         name="nncontroller" output="screen"
         launch-prefix="bash -c 'sleep 30; exec $0 $@' ">
     <param name="model_name" value="$(arg model_name)"/>
+    <param name="network_type" value="$(arg network_type)"/>
   </node>
 
 </launch>

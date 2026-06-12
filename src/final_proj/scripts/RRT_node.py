@@ -7,7 +7,8 @@ import numpy as np
 import cv2
 from std_msgs.msg import Float64MultiArray
 from nav_msgs.msg import OccupancyGrid, Path
-from geometry_msgs.msg import PoseStamped
+from geometry_msgs.msg import PoseStamped, Point
+from visualization_msgs.msg import Marker, MarkerArray
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from rrt import rrt_pathfinder
@@ -20,6 +21,8 @@ origin = None
 
 trajectory_pub = None
 path_pub = None
+path_history_pub = None
+path_history = []
 image_count = 0
 script_dir = os.path.dirname(os.path.abspath(__file__))
 project_root = os.path.abspath(os.path.join(script_dir, ".."))
@@ -71,7 +74,10 @@ def map_callback(msg):
 
 
 def build_planning_map(inflation_radius):
-    inflation_px = max(1, int(inflation_radius / resolution))
+    inflation_px = max(0, int(round(inflation_radius / resolution)))
+    if inflation_px <= 0:
+        return map_img.copy()
+
     kernel = cv2.getStructuringElement(
         cv2.MORPH_ELLIPSE, (2 * inflation_px + 1, 2 * inflation_px + 1)
     )
@@ -82,6 +88,36 @@ def build_planning_map(inflation_radius):
     planning_map = map_img.copy()
     planning_map[inflated_occupied > 0] = 0
     return planning_map
+
+
+def parse_inflation_list(value):
+    if value is None:
+        return []
+    if isinstance(value, str):
+        parts = [p.strip() for p in value.split(",")]
+    elif isinstance(value, (list, tuple)):
+        parts = value
+    else:
+        parts = [value]
+
+    radii = []
+    for part in parts:
+        if part == "":
+            continue
+        try:
+            radii.append(float(part))
+        except (TypeError, ValueError):
+            rospy.logwarn("Ignoring invalid inflation radius value: %s", str(part))
+    return radii
+
+
+def unique_inflation_attempts(values):
+    attempts = []
+    for value in values:
+        radius = max(0.0, float(value))
+        if not any(abs(radius - existing) < 1e-6 for existing in attempts):
+            attempts.append(radius)
+    return attempts
 
 
 def start_goal_callback(msg):
@@ -109,10 +145,16 @@ def start_goal_callback(msg):
         # surrounding free space, which would otherwise block exploration.
         inflation_radius = rospy.get_param("~inflation_radius", 0.28)
         fallback_radius = rospy.get_param("~narrow_passage_inflation_radius", 0.22)
+        planner_mode = rospy.get_param("~planner_mode", "rrt")
+        smooth_grid_path = rospy.get_param("~smooth_grid_path", False)
+        extra_fallbacks = parse_inflation_list(
+            rospy.get_param("~narrow_passage_extra_inflation_radii", "")
+        )
         allow_fallback = rospy.get_param("~allow_narrow_passage_fallback", True)
-        attempts = [inflation_radius]
-        if allow_fallback and fallback_radius < inflation_radius:
-            attempts.append(fallback_radius)
+        if allow_fallback:
+            attempts = unique_inflation_attempts([inflation_radius] + extra_fallbacks + [fallback_radius])
+        else:
+            attempts = unique_inflation_attempts([inflation_radius])
 
         last_error = None
         result = None
@@ -120,7 +162,15 @@ def start_goal_callback(msg):
         for attempt_radius in attempts:
             planning_map = build_planning_map(attempt_radius)
             try:
-                candidate = rrt_pathfinder(start, goal, planning_map, resolution, origin)
+                candidate = rrt_pathfinder(
+                    start,
+                    goal,
+                    planning_map,
+                    resolution,
+                    origin,
+                    planner_mode=planner_mode,
+                    smooth_path=smooth_grid_path,
+                )
             except Exception as exc:
                 last_error = exc
                 rospy.logwarn(
@@ -136,16 +186,15 @@ def start_goal_callback(msg):
             if reached_goal or attempt_radius == attempts[-1]:
                 break
             rospy.logwarn(
-                "RRT only found a partial path with inflation %.2fm; retrying narrow-passage inflation %.2fm.",
+                "RRT only found a partial path with inflation %.2fm; retrying with less conservative inflation.",
                 attempt_radius,
-                attempts[-1],
             )
 
         if result is None:
             raise last_error if last_error is not None else RuntimeError("RRT failed")
 
         start_px, goal_px, path_px, path_world, reached_goal = result
-        rospy.loginfo("RRT used obstacle inflation radius %.2fm", used_radius)
+        rospy.loginfo("RRT used planner=%s obstacle inflation radius %.2fm", planner_mode, used_radius)
 
         rospy.loginfo("Start px: %s", str(start_px))
         rospy.loginfo("Goal px: %s", str(goal_px))
@@ -165,6 +214,7 @@ def start_goal_callback(msg):
 
         trajectory_pub.publish(trajectory_msg)
         publish_path(path_world)
+        publish_path_history(path_world)
         rospy.loginfo("World trajectory (world coords) published on /trajectory")
 
         for i in range(0, len(trajectory_msg.data), 2):
@@ -195,6 +245,54 @@ def publish_path(path_world):
         path_msg.poses.append(pose)
 
     path_pub.publish(path_msg)
+
+
+def publish_path_history(path_world):
+    global path_history
+
+    if path_history_pub is None or len(path_world) < 2:
+        return
+
+    max_paths = rospy.get_param("~path_history_limit", 60)
+    path_history.append(list(path_world))
+    if len(path_history) > max_paths:
+        path_history = path_history[-max_paths:]
+
+    msg = MarkerArray()
+
+    clear = Marker()
+    clear.header.frame_id = "map"
+    clear.header.stamp = rospy.Time.now()
+    clear.action = Marker.DELETEALL
+    msg.markers.append(clear)
+
+    for idx, path in enumerate(path_history):
+        marker = Marker()
+        marker.header.frame_id = "map"
+        marker.header.stamp = clear.header.stamp
+        marker.ns = "generated_path_history"
+        marker.id = idx
+        marker.type = Marker.LINE_STRIP
+        marker.action = Marker.ADD
+        marker.pose.orientation.w = 1.0
+        marker.scale.x = 0.045
+        marker.color.r = 1.0
+        marker.color.g = 0.45
+        marker.color.b = 0.05
+        marker.color.a = 0.85
+        marker.lifetime = rospy.Duration(0)
+
+        for x_w, y_w in path:
+            point = Point()
+            point.x = x_w
+            point.y = y_w
+            point.z = 0.10
+            marker.points.append(point)
+
+        msg.markers.append(marker)
+
+    path_history_pub.publish(msg)
+
 
 def save_trajectory_image(map_img, path_px, start_px, goal_px):
     global image_count
@@ -227,7 +325,7 @@ def save_trajectory_image(map_img, path_px, start_px, goal_px):
 
 
 def main():
-    global trajectory_pub, path_pub
+    global trajectory_pub, path_pub, path_history_pub
 
     rospy.init_node("RRT_node", anonymous=False)
 
@@ -236,7 +334,8 @@ def main():
     rospy.Subscriber("/start_goal", Float64MultiArray, start_goal_callback)
 
     trajectory_pub = rospy.Publisher("/trajectory", Float64MultiArray, queue_size=10)
-    path_pub = rospy.Publisher("/rrt_path", Path, queue_size=10)
+    path_pub = rospy.Publisher("/rrt_path", Path, queue_size=10, latch=True)
+    path_history_pub = rospy.Publisher("/rrt_path_history", MarkerArray, queue_size=1, latch=True)
 
     rospy.loginfo("RRT_node started. Listening for occupancy grid on %s", map_topic)
     rospy.spin()

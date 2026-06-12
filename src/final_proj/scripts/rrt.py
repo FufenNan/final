@@ -2,6 +2,7 @@
 
 import random
 import math
+import heapq
 import numpy as np
 
 class Node:
@@ -124,7 +125,120 @@ def rrt_planner(map_img, start_px, goal_px, max_iter=10000, goal_sample_rate=0.1
         node = node.parent
     return path[::-1], reached_goal
 
-def rrt_pathfinder(start_world, goal_world, map_img, resolution, origin):
+
+def astar_planner(map_img, start_px, goal_px, max_expansions=200000):
+    start_node = Node(*start_px)
+    goal_node = Node(*goal_px)
+
+    if is_free(start_node.x, start_node.y, map_img) and is_free(goal_node.x, goal_node.y, map_img):
+        if check_path(start_node, goal_node, map_img):
+            return [(start_node.x, start_node.y), (goal_node.x, goal_node.y)], True
+
+    h, w = map_img.shape[:2]
+    sx, sy = int(start_px[0]), int(start_px[1])
+    gx, gy = int(goal_px[0]), int(goal_px[1])
+
+    g_score = np.full((h, w), np.inf, dtype=np.float32)
+    closed = np.zeros((h, w), dtype=np.uint8)
+    parent = {}
+
+    def heuristic(x, y):
+        return math.hypot(x - gx, y - gy)
+
+    free_mask = (map_img > 200).astype(np.uint8)
+    clearance_px = None
+    try:
+        import cv2
+        clearance_px = cv2.distanceTransform(free_mask, cv2.DIST_L2, 5)
+    except Exception:
+        clearance_px = None
+
+    def clearance_penalty(x, y):
+        if clearance_px is None:
+            return 0.0
+        clearance = float(clearance_px[y, x])
+        # Bias the path toward the middle of doorways/corridors without making
+        # narrow passages impossible.
+        return 1.8 / max(clearance, 1.0)
+
+    g_score[sy, sx] = 0.0
+    open_heap = [(heuristic(sx, sy), 0, sx, sy)]
+    counter = 1
+    best = (sx, sy)
+    best_h = heuristic(sx, sy)
+    expansions = 0
+
+    neighbors = (
+        (-1, 0, 1.0), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0),
+        (-1, -1, math.sqrt(2.0)), (1, -1, math.sqrt(2.0)),
+        (-1, 1, math.sqrt(2.0)), (1, 1, math.sqrt(2.0)),
+    )
+
+    while open_heap and expansions < max_expansions:
+        _, _, x, y = heapq.heappop(open_heap)
+        if closed[y, x]:
+            continue
+        closed[y, x] = 1
+        expansions += 1
+
+        h_now = heuristic(x, y)
+        if h_now < best_h:
+            best = (x, y)
+            best_h = h_now
+
+        if x == gx and y == gy:
+            best = (x, y)
+            break
+
+        for dx, dy, step_cost in neighbors:
+            nx, ny = x + dx, y + dy
+            if not (0 <= nx < w and 0 <= ny < h):
+                continue
+            if closed[ny, nx] or not is_free(nx, ny, map_img):
+                continue
+            if dx != 0 and dy != 0:
+                # Avoid diagonal corner cutting between two occupied cells.
+                if not (is_free(x + dx, y, map_img) and is_free(x, y + dy, map_img)):
+                    continue
+
+            tentative = g_score[y, x] + step_cost + clearance_penalty(nx, ny)
+            if tentative >= g_score[ny, nx]:
+                continue
+
+            parent[(nx, ny)] = (x, y)
+            g_score[ny, nx] = tentative
+            counter += 1
+            heapq.heappush(open_heap, (tentative + heuristic(nx, ny), counter, nx, ny))
+
+    reached_goal = (best[0] == gx and best[1] == gy)
+    path = [best]
+    while path[-1] != (sx, sy):
+        prev = parent.get(path[-1])
+        if prev is None:
+            break
+        path.append(prev)
+    path.reverse()
+    return path, reached_goal
+
+
+def shortcut_path(path, map_img):
+    if len(path) <= 2:
+        return path
+
+    shortcut = [path[0]]
+    anchor = 0
+    while anchor < len(path) - 1:
+        probe = len(path) - 1
+        while probe > anchor + 1:
+            if check_path(Node(*path[anchor]), Node(*path[probe]), map_img):
+                break
+            probe -= 1
+        shortcut.append(path[probe])
+        anchor = probe
+    return shortcut
+
+
+def rrt_pathfinder(start_world, goal_world, map_img, resolution, origin, planner_mode="rrt", smooth_path=False):
     img_height = map_img.shape[0]
     # === World to Map pixel conversion ===
     def world_to_map(x, y):
@@ -156,7 +270,13 @@ def rrt_pathfinder(start_world, goal_world, map_img, resolution, origin):
     start_px = start_px_free
     goal_px = goal_px_free
 
-    path_px, reached_goal = rrt_planner(map_img, start_px, goal_px)
+    if str(planner_mode).lower() == "astar":
+        path_px, reached_goal = astar_planner(map_img, start_px, goal_px)
+    else:
+        path_px, reached_goal = rrt_planner(map_img, start_px, goal_px)
+
+    if smooth_path:
+        path_px = shortcut_path(path_px, map_img)
 
     # If no usable motion segment exists, report failure to caller.
     if len(path_px) < 2:

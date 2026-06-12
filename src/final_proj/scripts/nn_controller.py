@@ -42,11 +42,19 @@ class ReLUNetwork:
         weights = []
         biases = []
         with h5py.File(h5_path, 'r') as f:
-            # 9 Dense layers: dense (layer0) ... dense_8 (layer8)
-            layer_names = ['dense'] + [f'dense_{i}' for i in range(1, 9)]
+            # Auto-detect layer names (dense, dense_1, dense_2, ...)
+            # Only include groups that actually contain kernel:0 / bias:0
+            mw = f['model_weights']
+            layer_names = []
+            for n in sorted(mw.keys(), key=lambda x: (len(x), x)):
+                try:
+                    if 'kernel:0' in mw[n][n]:
+                        layer_names.append(n)
+                except (KeyError, TypeError):
+                    pass  # skip non-layer groups (e.g. top_level_model_weights)
             for name in layer_names:
-                W = f['model_weights'][name][name]['kernel:0'][:]
-                b = f['model_weights'][name][name]['bias:0'][:]
+                W = mw[name][name]['kernel:0'][:]
+                b = mw[name][name]['bias:0'][:]
                 weights.append(W)
                 biases.append(b)
         rospy.loginfo(f"[nncontroller] Loaded {len(weights)} layers from {h5_path}")
@@ -81,8 +89,19 @@ GOAL_TOL = 0.15   # metres — stop publishing when within this radius
 PKG_DIR = os.path.dirname(os.path.abspath(__file__))
 
 def _model_paths(model_name):
-    """Return (h5, npz, mean, std) paths for the given model name."""
+    """Return (h5, npz, mean, std) paths for the given model name (relative-feature network)."""
     base = os.path.join(PKG_DIR, '..', 'models')
+    return (
+        os.path.join(base, f'trained_model_{model_name}.h5'),
+        os.path.join(base, f'trained_model_{model_name}.npz'),
+        os.path.join(base, f'input_mean_{model_name}.npy'),
+        os.path.join(base, f'input_std_{model_name}.npy'),
+    )
+
+
+def _model_paths_raw(model_name):
+    """Return (h5, npz, mean, std) paths for the raw-state network (train_ros_nn.py)."""
+    base = os.path.join(PKG_DIR)  # same directory as this script
     return (
         os.path.join(base, f'trained_model_{model_name}.h5'),
         os.path.join(base, f'trained_model_{model_name}.npz'),
@@ -99,9 +118,27 @@ class NNController:
     def __init__(self):
         rospy.init_node('nncontroller', anonymous=False)
 
+        # --- Network type selection ---------------------------------------- #
+        # "relative"  — original ReLUNetwork with relative-feature input
+        #               [dx_body, dy_body, sin(bear), cos(bear), dist, heading_err]
+        # "raw_state" — train_ros_nn.py network with raw-state input
+        #               [x, y, theta, goal_x, goal_y, goal_theta]
+        self.network_type = rospy.get_param("~network_type", "relative")
+        if self.network_type not in ("relative", "raw_state"):
+            rospy.logerr("[nncontroller] Unknown network_type '%s'. Falling back to 'relative'",
+                         self.network_type)
+            self.network_type = "relative"
+
         # Model selection: "ros" (default), "house", "world", "combined", "all"
         model_name = rospy.get_param("~model_name", "ros")
-        h5_path, npz_path, mean_path, std_path = _model_paths(model_name)
+
+        if self.network_type == "raw_state":
+            h5_path, npz_path, mean_path, std_path = _model_paths_raw(model_name)
+        else:
+            h5_path, npz_path, mean_path, std_path = _model_paths(model_name)
+
+        rospy.loginfo("[nncontroller] network_type='%s', model_name='%s'",
+                      self.network_type, model_name)
 
         # Load NN and normalisation parameters (NPZ first — more reliable)
         if os.path.isfile(npz_path):
@@ -143,6 +180,8 @@ class NNController:
         self.last_motion_pose = None
         self.last_motion_time = 0.0
         self.last_goal_xy = None
+        self.last_cmd_v = 0.0
+        self.last_cmd_w = 0.0
         self.max_angular_speed = rospy.get_param("~max_angular_speed", 0.65)
         self.front_stop_dist = rospy.get_param("~front_stop_dist", 0.32)
         self.side_stop_dist = rospy.get_param("~side_stop_dist", 0.12)
@@ -153,6 +192,16 @@ class NNController:
         self.stuck_move_epsilon = rospy.get_param("~stuck_move_epsilon", 0.045)
         self.recovery_back_duration = rospy.get_param("~recovery_back_duration", 1.45)
         self.recovery_turn_duration = rospy.get_param("~recovery_turn_duration", 1.0)
+        self.use_geometric_tracking = rospy.get_param("~use_geometric_tracking", True)
+        self.geometric_blend = rospy.get_param("~geometric_blend", 1.0)
+        self.geometric_max_linear = rospy.get_param("~geometric_max_linear", 0.18)
+        self.geometric_min_linear = rospy.get_param("~geometric_min_linear", 0.06)
+        self.geometric_linear_gain = rospy.get_param("~geometric_linear_gain", 0.75)
+        self.geometric_angular_gain = rospy.get_param("~geometric_angular_gain", 1.35)
+        self.geometric_heading_deadband = rospy.get_param("~geometric_heading_deadband", 0.045)
+        self.angular_smoothing = rospy.get_param("~angular_smoothing", 0.35)
+        self.side_steer_gain = rospy.get_param("~side_steer_gain", 0.18)
+        self.goal_tolerance = rospy.get_param("~goal_tolerance", GOAL_TOL)
         self.use_heading_stabilizer = rospy.get_param("~use_heading_stabilizer", False)
         self.use_progress_assist = rospy.get_param("~use_progress_assist", True)
         self.use_bearing_heading_feature = rospy.get_param("~use_bearing_heading_feature", True)
@@ -345,7 +394,10 @@ class NNController:
         return None
 
     def build_input(self):
-        """Build the same relative features used by train_nn_from_mpc_csv.py."""
+        """Build relative-goal features (default for 'relative' network_type).
+        Input: [dx_body, dy_body, sin(bearing_error), cos(bearing_error),
+                distance, goal_heading_error]
+        """
         x, y, theta    = self.pose
         gx, gy, gtheta = self.goal_pose
 
@@ -370,6 +422,16 @@ class NNController:
         ])
         return (raw - self.x_mean) / self.x_std
 
+    def build_input_raw_state(self):
+        """Build raw-state features (for 'raw_state' network_type, train_ros_nn.py).
+        Input: [x, y, theta, goal_x, goal_y, goal_theta]
+        """
+        x, y, theta    = self.pose
+        gx, gy, gtheta = self.goal_pose
+
+        raw = np.array([x, y, theta, gx, gy, gtheta], dtype=np.float64)
+        return (raw - self.x_mean) / self.x_std
+
     def goal_geometry(self):
         x, y, theta = self.pose
         gx, gy, _ = self.goal_pose
@@ -383,7 +445,7 @@ class NNController:
         """Keep NN tracking from orbiting around a waypoint."""
         dist, bearing_error = self.goal_geometry()
 
-        if dist < GOAL_TOL:
+        if dist < self.goal_tolerance:
             return v, w
 
         abs_bearing = abs(bearing_error)
@@ -408,7 +470,7 @@ class NNController:
             return v, w
 
         dist, bearing_error = self.goal_geometry()
-        if dist < max(GOAL_TOL, 0.18):
+        if dist < max(self.goal_tolerance, 0.18):
             return v, w
 
         open_ahead = self.front_min > 0.45 and self.front_left_min > 0.30 and self.front_right_min > 0.30
@@ -431,6 +493,53 @@ class NNController:
         else:
             w = float(np.clip(w, -0.65, 0.65))
 
+        return v, w
+
+    def geometric_tracking(self, v_nn, w_nn):
+        if not self.use_geometric_tracking:
+            return v_nn, w_nn
+
+        dist, bearing_error = self.goal_geometry()
+        abs_bearing = abs(bearing_error)
+        if abs_bearing < self.geometric_heading_deadband:
+            bearing_error = 0.0
+            abs_bearing = 0.0
+
+        w_geom = float(np.clip(
+            self.geometric_angular_gain * bearing_error,
+            -self.max_angular_speed,
+            self.max_angular_speed,
+        ))
+
+        if abs_bearing > 1.25:
+            v_geom = 0.025
+        elif abs_bearing > 0.75:
+            v_geom = 0.055
+        elif abs_bearing > 0.40:
+            v_geom = 0.085
+        else:
+            v_geom = min(
+                self.geometric_max_linear,
+                max(self.geometric_min_linear, self.geometric_linear_gain * dist),
+            )
+            if abs_bearing > 0.28:
+                v_geom = min(v_geom, 0.15)
+            elif abs_bearing > 0.16:
+                v_geom = min(v_geom, 0.19)
+
+        if dist < 0.25:
+            v_geom = min(v_geom, 0.08)
+
+        blend = float(np.clip(self.geometric_blend, 0.0, 1.0))
+        v = blend * v_geom + (1.0 - blend) * v_nn
+        w = blend * w_geom + (1.0 - blend) * w_nn
+        return v, w
+
+    def smooth_cmd(self, v, w):
+        alpha = float(np.clip(self.angular_smoothing, 0.0, 0.9))
+        w = alpha * self.last_cmd_w + (1.0 - alpha) * w
+        self.last_cmd_v = v
+        self.last_cmd_w = w
         return v, w
 
     def apply_safety_filter(self, v, w):
@@ -506,10 +615,12 @@ class NNController:
                 side_clearance = min(left_soft, right_soft)
                 ratio = (side_clearance - side_stop_dist) / max(1e-6, side_slow_dist - side_stop_dist)
                 v *= float(np.clip(ratio, 0.25, 1.0))
+                steer_scale = 1.0 - float(np.clip(ratio, 0.0, 1.0))
+                side_steer = self.side_steer_gain * steer_scale
                 if left_soft < right_soft:
-                    w -= 0.25
+                    w -= side_steer
                 elif right_soft < left_soft:
-                    w += 0.25
+                    w += side_steer
 
         return v, w
 
@@ -517,15 +628,15 @@ class NNController:
         angular_limit = self.max_angular_speed
         speed = abs(v)
         if speed < 0.04:
-            angular_limit = min(angular_limit, 0.60)
+            angular_limit = min(angular_limit, 0.70)
         elif speed < 0.10:
-            angular_limit = min(angular_limit, 0.65)
+            angular_limit = min(angular_limit, 0.75)
         elif speed < 0.16:
-            angular_limit = min(angular_limit, 0.58)
+            angular_limit = min(angular_limit, 0.70)
         elif speed < 0.22:
-            angular_limit = min(angular_limit, 0.50)
+            angular_limit = min(angular_limit, 0.62)
         else:
-            angular_limit = min(angular_limit, 0.45)
+            angular_limit = min(angular_limit, 0.55)
 
         return (
             float(np.clip(v, -V_MAX, V_MAX)),
@@ -545,6 +656,8 @@ class NNController:
             recovery = self.recovery_command()
             if recovery is not None:
                 v, w = self.clamp_cmd(*recovery)
+                self.last_cmd_v = v
+                self.last_cmd_w = w
                 cmd = Twist()
                 cmd.linear.x = v
                 cmd.angular.z = w
@@ -564,6 +677,8 @@ class NNController:
             ):
                 v, w = self.apply_safety_filter(0.0, 0.0)
                 v, w = self.clamp_cmd(v, w)
+                self.last_cmd_v = v
+                self.last_cmd_w = w
                 cmd = Twist()
                 cmd.linear.x = v
                 cmd.angular.z = w
@@ -573,27 +688,34 @@ class NNController:
 
             # Stop if goal reached
             dist = np.linalg.norm(self.pose[:2] - self.goal_pose[:2])
-            if dist < GOAL_TOL:
+            if dist < self.goal_tolerance:
                 self.stop()
                 self.rate.sleep()
                 continue
 
-            # NN inference
-            nn_input = self.build_input()
+            # NN inference — dispatch to the correct feature builder
+            if self.network_type == "raw_state":
+                nn_input = self.build_input_raw_state()
+            else:
+                nn_input = self.build_input()
             u = self.net.forward(nn_input)   # [v, w]
 
             v = float(np.clip(u[0], -V_MAX, V_MAX))
             w = float(np.clip(u[1], -W_MAX, W_MAX))
+            v, w = self.geometric_tracking(v, w)
             if self.use_heading_stabilizer:
                 v, w = self.stabilize_goal_tracking(v, w)
-            if self.use_progress_assist:
+            if self.use_progress_assist and not self.use_geometric_tracking:
                 v, w = self.assist_forward_progress(v, w)
             v, w = self.apply_safety_filter(v, w)
             v, w = self.clamp_cmd(v, w)
+            v, w = self.smooth_cmd(v, w)
 
             recovery = self.maybe_start_stuck_recovery(v, w)
             if recovery is not None:
                 v, w = self.clamp_cmd(*recovery)
+                self.last_cmd_v = v
+                self.last_cmd_w = w
 
             cmd = Twist()
             cmd.linear.x  = v
@@ -612,6 +734,8 @@ class NNController:
             self.rate.sleep()
 
     def stop(self):
+        self.last_cmd_v = 0.0
+        self.last_cmd_w = 0.0
         self.cmd_pub.publish(Twist())
 
 

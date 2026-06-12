@@ -25,14 +25,15 @@ SCAN_FILTER_ARGS="${SCAN_FILTER_ARGS:-}"
 MAP_FILTER_ARGS="${MAP_FILTER_ARGS:-}"
 SPAWN_X="${SPAWN_X:-}"
 SPAWN_Y="${SPAWN_Y:-}"
+NETWORK_TYPE="${NETWORK_TYPE:-relative}"
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 if [[ -z "$MANAGER_ARGS" ]]; then
-  MANAGER_ARGS="_robot_radius:=0.22 _footprint_padding:=0.12 _frontier_standoff:=0.50 _lookahead_distance:=0.30 _replan_period:=1.20 _shortcut_paths:=false _min_goal_clearance:=0.30 _min_frontier_cluster_size:=8 _min_frontier_goal_dist:=0.45 _max_frontier_goal_dist:=1.8 _max_local_path_execution_length:=0.7 _waypoint_tol_mid:=0.16 _waypoint_tol_final:=0.22 _reachable_obstacle_inflation_cells:=1 _max_consecutive_stalls:=1"
+  MANAGER_ARGS="_robot_radius:=0.22 _footprint_padding:=0.10 _frontier_standoff:=0.42 _lookahead_distance:=0.30 _tracking_lookahead_distance:=0.0 _tracking_lookahead_max_turn:=0.22 _drop_start_waypoint_dist:=0.30 _replan_period:=1.20 _shortcut_paths:=false _min_goal_clearance:=0.22 _min_frontier_cluster_size:=8 _min_frontier_goal_dist:=0.50 _max_frontier_goal_dist:=1.8 _max_local_path_execution_length:=0.95 _waypoint_tol_mid:=0.10 _waypoint_tol_final:=0.16 _blacklist_radius:=0.50 _recent_goal_radius:=0.50 _reachable_obstacle_inflation_cells:=1 _max_consecutive_stalls:=1"
 fi
 
 if [[ -z "$RRT_ARGS" ]]; then
-  RRT_ARGS="_planner_mode:=astar _robot_radius:=0.22 _footprint_padding:=0.12 _smooth_grid_path:=false _inflation_radius:=0.26 _narrow_passage_inflation_radius:=0.20 _waypoint_spacing:=0.14"
+  RRT_ARGS="_planner_mode:=astar _robot_radius:=0.22 _footprint_padding:=0.10 _smooth_grid_path:=false _inflation_radius:=0.22 _narrow_passage_extra_inflation_radii:=0.16 _narrow_passage_inflation_radius:=0.12 _waypoint_spacing:=0.10"
 fi
 
 if [[ -z "$SCAN_FILTER_ARGS" ]]; then
@@ -40,11 +41,16 @@ if [[ -z "$SCAN_FILTER_ARGS" ]]; then
 fi
 
 if [[ "$CONTROLLER" == "nn" && -z "$CONTROLLER_ARGS" ]]; then
-  CONTROLLER_ARGS="_max_angular_speed:=0.65 _front_stop_dist:=0.32 _side_stop_dist:=0.12 _side_scrape_dist:=0.10 _side_slow_dist:=0.22 _slow_dist:=0.62 _stuck_timeout:=2.8 _stuck_move_epsilon:=0.045 _recovery_back_duration:=1.45 _recovery_turn_duration:=1.0"
+  CONTROLLER_ARGS="_max_angular_speed:=0.75 _front_stop_dist:=0.30 _side_stop_dist:=0.13 _side_scrape_dist:=0.10 _side_slow_dist:=0.24 _side_steer_gain:=0.18 _slow_dist:=0.58 _use_geometric_tracking:=true _use_progress_assist:=false _goal_tolerance:=0.07 _geometric_blend:=1.0 _geometric_max_linear:=0.18 _geometric_min_linear:=0.05 _geometric_linear_gain:=0.60 _geometric_angular_gain:=1.25 _geometric_heading_deadband:=0.035 _angular_smoothing:=0.35 _stuck_timeout:=2.8 _stuck_move_epsilon:=0.045 _recovery_back_duration:=1.45 _recovery_turn_duration:=1.0"
+fi
+
+# Append network_type if using raw_state (train_ros_nn.py model)
+if [[ "$CONTROLLER" == "nn" && "$NETWORK_TYPE" == "raw_state" ]]; then
+  CONTROLLER_ARGS="$CONTROLLER_ARGS _network_type:=raw_state"
 fi
 
 if [[ -z "$MAP_FILTER_ARGS" ]]; then
-  MAP_FILTER_ARGS="_small_component_cells:=1 _obstacle_inflation_cells:=1"
+  MAP_FILTER_ARGS="_small_component_cells:=1 _obstacle_inflation_cells:=0"
 fi
 
 for arg in "${@:3}"; do
@@ -119,33 +125,45 @@ case "$CONTROLLER" in
   nn)
     CONTROLLER_CMD="python3 $PROJECT_ROOT/scripts/nn_controller.py $CONTROLLER_ARGS"
 
-    if [[ ! -f "$PROJECT_ROOT/models/trained_model_ros.h5" && ! -f "$PROJECT_ROOT/models/trained_model_ros.npz" ]]; then
-      echo "[ERROR] Missing NN model. Expected one of:"
-      echo "        $PROJECT_ROOT/models/trained_model_ros.h5"
-      echo "        $PROJECT_ROOT/models/trained_model_ros.npz"
-      exit 1
-    fi
+    if [[ "$NETWORK_TYPE" == "raw_state" ]]; then
+      # raw_state model files live in scripts/ (from train_ros_nn.py)
+      if [[ ! -f "$PROJECT_ROOT/scripts/trained_model_ros.h5" && ! -f "$PROJECT_ROOT/scripts/trained_model_ros.npz" ]]; then
+        echo "[ERROR] Missing raw_state NN model. Expected one of:"
+        echo "        $PROJECT_ROOT/scripts/trained_model_ros.h5"
+        echo "        $PROJECT_ROOT/scripts/trained_model_ros.npz"
+        exit 1
+      fi
+      # skip manifest checks — raw_state model is trained by train_ros_nn.py,
+      # not the MPC-tracking pipeline
+    else
+      if [[ ! -f "$PROJECT_ROOT/models/trained_model_ros.h5" && ! -f "$PROJECT_ROOT/models/trained_model_ros.npz" ]]; then
+        echo "[ERROR] Missing NN model. Expected one of:"
+        echo "        $PROJECT_ROOT/models/trained_model_ros.h5"
+        echo "        $PROJECT_ROOT/models/trained_model_ros.npz"
+        exit 1
+      fi
 
-    if [[ ! -f "$MODEL_MANIFEST" ]]; then
-      echo "[ERROR] Missing model manifest: $MODEL_MANIFEST"
-      echo "        Create it with data_world=empty.world and label_source=tracking_mpc"
-      exit 1
-    fi
+      if [[ ! -f "$MODEL_MANIFEST" ]]; then
+        echo "[ERROR] Missing model manifest: $MODEL_MANIFEST"
+        echo "        Create it with data_world=empty.world and label_source=tracking_mpc"
+        exit 1
+      fi
 
-    if ! grep -q '^data_world=empty.world$' "$MODEL_MANIFEST"; then
-      echo "[ERROR] Model manifest requirement failed: data must be collected in empty.world"
-      exit 1
-    fi
+      if ! grep -q '^data_world=empty.world$' "$MODEL_MANIFEST"; then
+        echo "[ERROR] Model manifest requirement failed: data must be collected in empty.world"
+        exit 1
+      fi
 
-    if ! grep -q '^label_source=tracking_mpc$' "$MODEL_MANIFEST"; then
-      echo "[ERROR] Model manifest requirement failed: labels must come from tracking MPC"
-      exit 1
-    fi
+      if ! grep -q '^label_source=tracking_mpc$' "$MODEL_MANIFEST"; then
+        echo "[ERROR] Model manifest requirement failed: labels must come from tracking MPC"
+        exit 1
+      fi
 
-    if ! grep -q '^feature_type=relative_body_goal_v1$' "$MODEL_MANIFEST"; then
-      echo "[ERROR] Model manifest requirement failed: expected feature_type=relative_body_goal_v1"
-      echo "        Retrain with: python3 $PROJECT_ROOT/scripts/train_nn_from_mpc_csv.py"
-      exit 1
+      if ! grep -q '^feature_type=relative_body_goal_v1$' "$MODEL_MANIFEST"; then
+        echo "[ERROR] Model manifest requirement failed: expected feature_type=relative_body_goal_v1"
+        echo "        Retrain with: python3 $PROJECT_ROOT/scripts/train_nn_from_mpc_csv.py"
+        exit 1
+      fi
     fi
     ;;
   pid)
@@ -216,6 +234,7 @@ echo "[INFO] Gazebo cmd : $GAZEBO_LAUNCH_CMD"
 echo "[INFO] Gazebo GUI : $GAZEBO_GUI"
 echo "[INFO] RViz       : $RVIZ_MODE"
 echo "[INFO] Controller : $CONTROLLER"
+echo "[INFO] Network type: $NETWORK_TYPE"
 echo "[INFO] Model      : $MODEL"
 echo "[INFO] Spawn      : x=$SPAWN_X y=$SPAWN_Y"
 echo "[INFO] Manager args: ${MANAGER_ARGS:-<none>}"

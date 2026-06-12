@@ -324,6 +324,26 @@ def truncate_trajectory_to_horizon(max_length):
     )
 
 
+def drop_planner_start_waypoint(max_start_dist):
+    global trajectory_points
+
+    if len(trajectory_points) < 2:
+        return
+    if not update_robot_pose_from_tf():
+        return
+
+    sx, sy = trajectory_points[0]
+    start_dist = math.hypot(current_x - sx, current_y - sy)
+    if start_dist <= max_start_dist:
+        dropped = trajectory_points.pop(0)
+        rospy.loginfo(
+            "Dropping planner start waypoint (%.3f, %.3f), dist from robot %.3f.",
+            dropped[0],
+            dropped[1],
+            start_dist,
+        )
+
+
 def world_to_grid(x, y):
     if not map_ready:
         return None
@@ -360,7 +380,9 @@ def remember_blacklisted_goal(x, y):
         del blacklisted_goals[:-100]
 
 
-def is_near_blacklisted(x, y, threshold=0.30):
+def is_near_blacklisted(x, y, threshold=None):
+    if threshold is None:
+        threshold = rospy.get_param("~blacklist_radius", 0.45)
     for item in blacklisted_goals:
         bx, by = item[0], item[1]
         if math.hypot(x - bx, y - by) < threshold:
@@ -374,7 +396,9 @@ def prune_recent_goals(cooldown_s=25.0):
         recent_reached_goals.popleft()
 
 
-def is_near_recent_goal(x, y, threshold=0.35):
+def is_near_recent_goal(x, y, threshold=None):
+    if threshold is None:
+        threshold = rospy.get_param("~recent_goal_radius", 0.45)
     for gx, gy, _ in recent_reached_goals:
         if math.hypot(x - gx, y - gy) < threshold:
             return True
@@ -655,6 +679,9 @@ def pick_frontier_goal():
             continue
 
         dist = math.hypot(gx - current_x, gy - current_y)
+        if dist < min_goal_dist:
+            continue
+
         info_gain = float(len(cells))
 
         # Lower score is better. Keep distance relevant, but give meaningful
@@ -688,27 +715,46 @@ def pick_frontier_goal():
     candidates.sort(key=lambda item: item[0])
 
     for _, gx, gy, info_gain, dist in candidates:
-        if dist < min_goal_dist:
-            continue
         if is_near_recent_goal(gx, gy):
             continue
         publish_frontier_markers(candidates, selected=(gx, gy))
         return (gx, gy, info_gain, dist)
 
-    for _, gx, gy, info_gain, dist in candidates:
-        if is_near_recent_goal(gx, gy):
-            continue
-        publish_frontier_markers(candidates, selected=(gx, gy))
-        return (gx, gy, info_gain, dist)
-
-    # Last resort when every candidate is in cooldown radius.
-    _, gx, gy, info_gain, dist = candidates[0]
-    publish_frontier_markers(candidates, selected=(gx, gy))
-    return (gx, gy, info_gain, dist)
+    rospy.logwarn_throttle(
+        5.0,
+        "All reachable frontier candidates are in cooldown/blacklist; holding position briefly.",
+    )
+    publish_frontier_markers(candidates)
+    return None
 
 
 def distance_to_point(x, y):
     return math.sqrt((current_x - x) ** 2 + (current_y - y) ** 2)
+
+
+def should_advance_past_waypoint(index, dist, waypoint_tol):
+    if dist < waypoint_tol:
+        return True
+    if index >= len(trajectory_points) - 1:
+        return False
+
+    wx, wy = trajectory_points[index]
+    nx, ny = trajectory_points[index + 1]
+    seg_x = nx - wx
+    seg_y = ny - wy
+    seg_len_sq = seg_x * seg_x + seg_y * seg_y
+    if seg_len_sq < 1e-8:
+        return True
+
+    # If the robot has crossed the plane through this waypoint perpendicular to
+    # the next path segment, this dense intermediate point is behind us.  Do not
+    # turn back just to hit a 10cm grid waypoint.
+    progress = ((current_x - wx) * seg_x + (current_y - wy) * seg_y) / seg_len_sq
+    next_dist = math.hypot(current_x - nx, current_y - ny)
+    if progress > 0.25 and next_dist + 0.03 < dist:
+        return True
+
+    return False
 
 
 def publish_reference(ref_pub, x_ref, y_ref, theta_ref, mode):
@@ -740,6 +786,26 @@ def compute_waypoint_theta(index):
     return math.atan2(y1 - y0, x1 - x0)
 
 
+def lookahead_waypoint_index(start_index, lookahead_distance, max_turn_angle):
+    if lookahead_distance <= 0.0 or start_index >= len(trajectory_points) - 1:
+        return start_index
+
+    travelled = 0.0
+    last_x, last_y = trajectory_points[start_index]
+    base_heading = compute_waypoint_theta(start_index)
+    for idx in range(start_index + 1, len(trajectory_points)):
+        x, y = trajectory_points[idx]
+        segment_heading = math.atan2(y - last_y, x - last_x)
+        if abs(wrap_to_pi(segment_heading - base_heading)) > max_turn_angle:
+            return max(start_index, idx - 1)
+        travelled += math.hypot(x - last_x, y - last_y)
+        if travelled >= lookahead_distance:
+            return idx
+        last_x, last_y = x, y
+
+    return len(trajectory_points) - 1
+
+
 def follow_trajectory(ref_pub):
     global trajectory_points
 
@@ -756,6 +822,8 @@ def follow_trajectory(ref_pub):
     no_progress_timeout_mid = 6.0
     no_progress_timeout_final = 8.0
     max_consecutive_stalls = rospy.get_param("~max_consecutive_stalls", 2)
+    tracking_lookahead = rospy.get_param("~tracking_lookahead_distance", 0.0)
+    tracking_lookahead_max_turn = rospy.get_param("~tracking_lookahead_max_turn", 0.22)
     rate = rospy.Rate(10)
     n = len(trajectory_points)
     consecutive_stalls = 0
@@ -781,13 +849,19 @@ def follow_trajectory(ref_pub):
             update_robot_pose_from_tf()
             now = rospy.Time.now().to_sec()
             dist = distance_to_point(wx, wy)
-            rospy.loginfo("dist to wp %d: %.3f", i + 1, dist)
+            target_index = lookahead_waypoint_index(
+                i,
+                tracking_lookahead if not is_last else 0.0,
+                tracking_lookahead_max_turn,
+            )
+            tx, ty = trajectory_points[target_index]
+            rospy.loginfo("dist to wp %d: %.3f target=%d", i + 1, dist, target_index + 1)
 
-            theta_ref = compute_waypoint_theta(i)
-            publish_reference(ref_pub, wx, wy, theta_ref, mode=wp_mode)
+            theta_ref = compute_waypoint_theta(target_index)
+            publish_reference(ref_pub, tx, ty, theta_ref, mode=wp_mode)
             waypoint_tol = waypoint_tol_final if is_last else waypoint_tol_mid
-            if dist < waypoint_tol:
-                rospy.loginfo("Reached waypoint %d", i + 1)
+            if should_advance_past_waypoint(i, dist, waypoint_tol):
+                rospy.loginfo("Reached/skipped waypoint %d", i + 1)
                 consecutive_stalls = 0
                 if is_last:
                     final_reached = True
@@ -804,7 +878,12 @@ def follow_trajectory(ref_pub):
                 stalled = True
                 break
 
-            rate.sleep()
+            try:
+                rate.sleep()
+            except rospy.exceptions.ROSTimeMovedBackwardsException:
+                rospy.logwarn("ROS time moved backwards while following trajectory; aborting this trajectory.")
+                stalled = True
+                break
             if rospy.Time.now().to_sec() - start_time > 16.0:
                 rospy.logwarn("Timeout at waypoint %d (dist=%.3f), skipping to next",
                               i + 1, dist)
@@ -845,16 +924,23 @@ def request_rrt_path(start_goal_pub, x_goal, y_goal):
     rate = rospy.Rate(10)
     while not rospy.is_shutdown():
         if received_trajectory and len(trajectory_points) >= 2:
+            drop_planner_start_waypoint(rospy.get_param("~drop_start_waypoint_dist", 0.30))
             max_exec_len = rospy.get_param("~max_local_path_execution_length", 0.9)
             truncate_trajectory_to_horizon(max_exec_len)
             return True
-        if received_trajectory and len(trajectory_points) < 2:
-            rospy.logwarn("Received degenerate trajectory with fewer than 2 waypoints")
+        if received_trajectory and len(trajectory_points) == 1:
+            return True
+        if received_trajectory and len(trajectory_points) < 1:
+            rospy.logwarn("Received empty trajectory")
             return False
         if rospy.Time.now().to_sec() - t0 > timeout_s:
             rospy.logwarn("Timed out waiting for /trajectory")
             return False
-        rate.sleep()
+        try:
+            rate.sleep()
+        except rospy.exceptions.ROSTimeMovedBackwardsException:
+            rospy.logwarn("ROS time moved backwards while waiting for /trajectory")
+            return False
 
 
 def main():
@@ -923,40 +1009,43 @@ def main():
         rospy.loginfo("Selected frontier goal=(%.2f, %.2f), dist=%.2f, info_gain=%.0f",
                       x_goal, y_goal, dist, info_gain)
 
-        if dist < 0.35:
-            rospy.loginfo("Goal is already very close (dist=%.2f). Marking as reached and reselecting.", dist)
+        if dist < rospy.get_param("~min_frontier_goal_dist", 0.45):
+            rospy.loginfo("Goal is already very close (dist=%.2f). Blacklisting local frontier fragment and reselecting.", dist)
+            remember_blacklisted_goal(x_goal, y_goal)
             remember_reached_goal(x_goal, y_goal)
             rospy.sleep(0.2)
             continue
 
-        planned = request_rrt_path(start_goal_pub, x_goal, y_goal)
-        if not planned:
-            rospy.logwarn("Path planning failed for frontier goal; blacklisting it.")
-            remember_blacklisted_goal(x_goal, y_goal)
-            rospy.sleep(0.5)
-            continue
+        while not rospy.is_shutdown():
+            planned = request_rrt_path(start_goal_pub, x_goal, y_goal)
+            if not planned:
+                rospy.logwarn("Path planning failed for frontier goal; blacklisting it.")
+                remember_blacklisted_goal(x_goal, y_goal)
+                rospy.sleep(0.5)
+                break
 
-        final_reached = follow_trajectory(ref_pub)
+            final_reached = follow_trajectory(ref_pub)
 
-        update_robot_pose_from_tf()
-        final_dist = math.hypot(current_x - x_goal, current_y - y_goal)
-        if trajectory_truncated and final_reached:
-            rospy.loginfo(
-                "Completed local path segment toward frontier; replanning from updated pose instead of chasing far goal."
-            )
-            rospy.sleep(0.2)
-            continue
+            update_robot_pose_from_tf()
+            final_dist = math.hypot(current_x - x_goal, current_y - y_goal)
+            if trajectory_truncated and final_reached and final_dist > 0.6:
+                rospy.loginfo(
+                    "Completed local path segment toward same frontier; replanning next segment from updated pose."
+                )
+                rospy.sleep(0.1)
+                continue
 
-        if (not final_reached) or final_dist > 0.6:
-            rospy.logwarn(
-                "Could not approach frontier closely (final_reached=%s, final_dist=%.2f). Blacklisting.",
-                final_reached,
-                final_dist,
-            )
-            remember_blacklisted_goal(x_goal, y_goal)
-        else:
-            remember_reached_goal(x_goal, y_goal)
-            rospy.loginfo("Frontier reached successfully. Selecting next frontier.")
+            if (not final_reached) or final_dist > 0.6:
+                rospy.logwarn(
+                    "Could not approach frontier closely (final_reached=%s, final_dist=%.2f). Blacklisting.",
+                    final_reached,
+                    final_dist,
+                )
+                remember_blacklisted_goal(x_goal, y_goal)
+            else:
+                remember_reached_goal(x_goal, y_goal)
+                rospy.loginfo("Frontier reached successfully. Selecting next frontier.")
+            break
 
         rospy.sleep(0.3)
 
